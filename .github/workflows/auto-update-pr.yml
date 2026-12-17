@@ -1,0 +1,83 @@
+name: Auto-update PR branch
+
+on:
+  workflow_call:
+    inputs:
+      base_branch:
+        description: Target base branch to watch
+        type: string
+        default: main
+    secrets:
+      APP_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+
+concurrency:
+  group: auto-update-pr-${{ github.repository }}-${{ inputs.base_branch }}
+  cancel-in-progress: false
+
+jobs:
+  update-one:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Mint GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v2 # pin to full SHA when committing
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Update oldest BEHIND auto-merge PR
+        uses: actions/github-script@v7 # pin to full SHA when committing
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const { owner, repo } = context.repo;
+            const base = ${{ toJSON(inputs.base_branch) }};
+
+            const { repository } = await github.graphql(`
+              query($owner: String!, $repo: String!, $base: String!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequests(
+                    states: OPEN,
+                    baseRefName: $base,
+                    first: 30,
+                    orderBy: { field: CREATED_AT, direction: ASC }
+                  ) {
+                    nodes {
+                      number
+                      isDraft
+                      isCrossRepository
+                      mergeable
+                      mergeStateStatus
+                      headRefOid
+                      autoMergeRequest { enabledAt }
+                    }
+                  }
+                }
+              }
+            `, { owner, repo, base });
+
+            const target = repository.pullRequests.nodes.find((pr) =>
+              pr.autoMergeRequest &&
+              !pr.isDraft &&
+              !pr.isCrossRepository &&
+              pr.mergeable === 'MERGEABLE' &&
+              pr.mergeStateStatus === 'BEHIND'
+            );
+
+            if (!target) {
+              core.info('No BEHIND auto-merge PRs to update.');
+              return;
+            }
+
+            core.info(`Updating PR #${target.number} (${target.headRefOid})`);
+            await github.rest.pulls.updateBranch({
+              owner,
+              repo,
+              pull_number: target.number,
+              expected_head_sha: target.headRefOid,
+            });
