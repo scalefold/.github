@@ -25,20 +25,22 @@ jobs:
     steps:
       - name: Mint GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@v2 # pin to full SHA when committing
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
       - name: Update oldest BEHIND auto-merge PR
-        uses: actions/github-script@v7 # pin to full SHA when committing
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BASE_BRANCH: ${{ inputs.base_branch }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
             const { owner, repo } = context.repo;
-            const base = ${{ toJSON(inputs.base_branch) }};
+            const base = process.env.BASE_BRANCH;
 
-            const { repository } = await github.graphql(`
+            const query = `
               query($owner: String!, $repo: String!, $base: String!) {
                 repository(owner: $owner, name: $repo) {
                   pullRequests(
@@ -59,19 +61,73 @@ jobs:
                   }
                 }
               }
-            `, { owner, repo, base });
+            `;
 
-            const target = repository.pullRequests.nodes.find((pr) =>
-              pr.autoMergeRequest &&
-              !pr.isDraft &&
-              !pr.isCrossRepository &&
-              pr.mergeable === 'MERGEABLE' &&
-              pr.mergeStateStatus === 'BEHIND'
-            );
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            const maxAttempts = 6;
+            const retryDelayMs = 5000;
+
+            let target = null;
+            let earlierUnknowns = [];
+
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              const { repository } = await github.graphql(query, { owner, repo, base });
+              const candidates = repository.pullRequests.nodes.filter((pr) =>
+                pr.autoMergeRequest &&
+                !pr.isDraft &&
+                !pr.isCrossRepository
+              );
+
+              if (candidates.length === 0) {
+                core.info('No eligible auto-merge PRs found.');
+                return;
+              }
+
+              target = null;
+              earlierUnknowns = [];
+
+              for (const pr of candidates) {
+                const isUnknown =
+                  pr.mergeable === 'UNKNOWN' || pr.mergeStateStatus === 'UNKNOWN';
+                const isBehind =
+                  pr.mergeable === 'MERGEABLE' && pr.mergeStateStatus === 'BEHIND';
+
+                if (isUnknown) {
+                  if (!target) {
+                    earlierUnknowns.push(pr.number);
+                  }
+                } else if (isBehind && !target) {
+                  target = pr;
+                }
+              }
+
+              if (earlierUnknowns.length === 0) {
+                break;
+              }
+
+              if (attempt < maxAttempts) {
+                core.info(
+                  `Attempt ${attempt}/${maxAttempts}: PR(s) #${earlierUnknowns.join(', #')} still have UNKNOWN merge state; retrying in ${retryDelayMs / 1000}s...`
+                );
+                await sleep(retryDelayMs);
+              }
+            }
 
             if (!target) {
-              core.info('No BEHIND auto-merge PRs to update.');
+              if (earlierUnknowns.length > 0) {
+                core.warning(
+                  `No confirmed BEHIND auto-merge PRs to update after ${maxAttempts} attempts; PR(s) #${earlierUnknowns.join(', #')} remained UNKNOWN.`
+                );
+              } else {
+                core.info('No BEHIND auto-merge PRs to update.');
+              }
               return;
+            }
+
+            if (earlierUnknowns.length > 0) {
+              core.warning(
+                `Earlier PR(s) #${earlierUnknowns.join(', #')} remained UNKNOWN after ${maxAttempts} attempts; falling back to PR #${target.number}.`
+              );
             }
 
             core.info(`Updating PR #${target.number} (${target.headRefOid})`);
