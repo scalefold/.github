@@ -7,9 +7,11 @@ on:
         description: Target base branch to watch
         type: string
         default: main
-    secrets:
-      APP_ID:
+      app_id:
+        description: GitHub App ID or Client ID
+        type: string
         required: true
+    secrets:
       APP_PRIVATE_KEY:
         required: true
 
@@ -27,7 +29,7 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.APP_ID }}
+          client-id: ${{ inputs.app_id }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
       - name: Update oldest BEHIND auto-merge PR
